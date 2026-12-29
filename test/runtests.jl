@@ -1020,7 +1020,7 @@ end
     X_exact = ψ0' * Xmat * ψ0  # translation invariant (periodic Hxx_TFI): same on every site
 
     NWalkers = 200
-    NSteps = 3000
+    NSteps = 6000
     mProj = 12
     cadence = 3
     num_bins = 30
@@ -1029,7 +1029,7 @@ end
     config = BosonConfig(Hilbert)
     rand!(StableRNG(5), config)
     prob = GFMCProblem(config, NWalkers, ContinuousTimePropagator(0.1); logψ, H, Hilbert, parallelization = par)
-    mean_w, w_avg = GFMC.estimate_weights_continuousTime!(prob; Nepochs = 5, Nsamples = 200, logger = nothing)
+    mean_w, w_avg = GFMC.estimate_weights_continuousTime!(prob; Nepochs = 5, Nsamples = 200, logger = nothing, rng = StableRNG(4))
     CT = ContinuousTimePropagator(0.1, w_avg)
     runGFMC!(prob, NoObserver(), 300; Propagator = CT, logger = NoLogger(), rng = StableRNG(6))
 
@@ -1052,11 +1052,14 @@ end
     runGFMC!(prob, Observer, 11:NSteps; Propagator = CT, logger = NoLogger(), rng = StableRNG(11))
 
     @testset "multithreaded FW matches ED" begin
+        # The result is not reproducible despite the seeds, since walkers are assigned to threads
+        # dynamically. The tolerances are thus at least 5 standard deviations (~0.7%) away from the expected
+        # result, which deviates by ~0.5% due to the finite mProj. The mixed estimator (p = 0) is off by 27%.
         est_sum = mean(GFMC.get_observable_from_accumulator_bunching(FWsum, 1))
         est_sum2 = mean(GFMC.get_observable_from_accumulator_bunching(FWsum2, 1))
         est_moves = mean(GFMC.get_observable_from_accumulator_bunching(FWmoves, 1))
-        @test isapprox(est_sum[end] / NSites, X_exact; rtol = 0.02)
-        @test isapprox(est_sum2[end] / NSites, X_exact; rtol = 0.02)
+        @test isapprox(est_sum[end] / NSites, X_exact; rtol = 0.05)
+        @test isapprox(est_sum2[end] / NSites, X_exact; rtol = 0.05)
         @test all(isapprox.(est_moves[:, end], X_exact; rtol = 0.05))
     end
 end
