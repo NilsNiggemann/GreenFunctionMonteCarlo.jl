@@ -23,6 +23,7 @@ struct LazyObservableAccumulator{ObsType<:AbstractObservable,T_high<:AbstractFlo
     Obs_numerators::Array{T_high,3}
     Obs_denominators::Matrix{T_high}
     m_values::Vector{Int}
+    m_rhs_values::Vector{Int}
     batches::Vector{idxrange}
 end
 projection_order(Observables::LazyObservableAccumulator) = size(Observables.Obs_denominators,1) - 1
@@ -33,7 +34,7 @@ function reset_accumulator!(Observables::LazyObservableAccumulator)
     return Observables
 end
 """
-    LazyObservableAccumulator(filename,conf<:AbstractConfig , Observable::AbstractObservable, BasicAcc::BasicAccumulator, m_proj::Integer, NWalkers::Integer, NThreads::Integer; Obs_Name = _type_stripped(Observable))
+    LazyObservableAccumulator(filename,conf<:AbstractConfig , Observable::AbstractObservable, BasicAcc::BasicAccumulator, m_proj::Integer, NWalkers::Integer, NThreads::Integer; Obs_Name = _type_stripped(Observable), m_rhs = nothing)
 
 Constructs an `LazyObservableAccumulator` for accumulating measurements of a given observable during a Monte Carlo simulation.
 
@@ -46,6 +47,7 @@ Constructs an `LazyObservableAccumulator` for accumulating measurements of a giv
 - `NWalkers::Integer`: The number of walkers used in the simulation.
 - `NThreads::Integer`: The number of threads to be used for parallel accumulation.
 - `Obs_Name`: (optional) The name of the observable, defaults to the name of the Observable struct.
+- `m_rhs`: (optional) Number of projection steps applied *before* the measurement (right-hand side), see [`resolve_m_rhs`](@ref). `nothing` (default) uses the same number of steps on both sides of the observable. An integer keeps the right-hand side fixed for every projection order.
 
 # Returns
 An `LazyObservableAccumulator` object configured for the specified observable and simulation parameters.
@@ -53,7 +55,7 @@ An `LazyObservableAccumulator` object configured for the specified observable an
 # See also
 - [`ObservableAccumulator`](@ref)
 """
-function LazyObservableAccumulator(filename,conf::AbstractConfig,Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_values::AbstractVector{Int},NWalkers::Integer,NThreads::Integer;Obs_Name = _type_stripped(Observable))
+function LazyObservableAccumulator(filename,conf::AbstractConfig,Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_values::AbstractVector{Int},NWalkers::Integer,NThreads::Integer;Obs_Name = _type_stripped(Observable),m_rhs::Union{Nothing,Integer}=nothing)
     Obs_out = obs(Observable)
     NumObs = length(Obs_out)
 
@@ -66,12 +68,14 @@ function LazyObservableAccumulator(filename,conf::AbstractConfig,Observable::Abs
     m_proj = maximum(mvals)+1 # account for 0 projection 
     num_proj = length(mvals)
     @assert m_proj <= projection_order(BasicAcc) "Projection order m_proj=$(m_proj) must be less than the projection order of the BasicAccumulator =$(projection_order(BasicAcc))"
+    m_rhs_values = resolve_m_rhs(m_rhs,mvals,max_projection_window(BasicAcc))
     Obs_Buffers = CircularArrays.CircularArray(zeros(eltype(conf),NWalkers,length(conf),m_proj))
     
     Obs_numerators = maybe_MMap_array(filename,"$(Obs_Name)_numerator",Float64,(NumObs,num_proj,num_bins))
     Obs_denominators = maybe_MMap_array(filename,"$(Obs_Name)_denominator",Float64,(num_proj,num_bins))
 
     maybe_write_array(filename,"$(Obs_Name)_m_values",mvals)
+    maybe_write_array(filename,"$(Obs_Name)_m_rhs_values",m_rhs_values)
     Polyester.reset_threads!()
     # precompute batches for parallel processing and store in the accumulator
     n_obs = length(Obs_out)
@@ -80,11 +84,11 @@ function LazyObservableAccumulator(filename,conf::AbstractConfig,Observable::Abs
     batches_iter = ChunkSplitters.chunks(1:(n_obs * n_m), n = nchunks, split = ChunkSplitters.Consecutive())
     stored_batches = collect(batches_iter)
 
-    ObsAcc = LazyObservableAccumulator(BasicAcc,ObsFunc,Obs_Buffers,Obs_numerators,Obs_denominators,mvals, stored_batches)
+    ObsAcc = LazyObservableAccumulator(BasicAcc,ObsFunc,Obs_Buffers,Obs_numerators,Obs_denominators,mvals,m_rhs_values,stored_batches)
     return ObsAcc
 end
 
-LazyObservableAccumulator(conf,Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_proj,NWalkers::Integer,NThreads::Integer) = LazyObservableAccumulator(nothing,conf,Observable,BasicAcc,m_proj,NWalkers,NThreads)
+LazyObservableAccumulator(conf,Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_proj,NWalkers::Integer,NThreads::Integer;kwargs...) = LazyObservableAccumulator(nothing,conf,Observable,BasicAcc,m_proj,NWalkers,NThreads;kwargs...)
 
 function saveObservables_before!(Observables::LazyObservableAccumulator,i,Walkers::AbstractWalkerEnsemble,H::AbstractSignFreeOperator,reconfiguration::AbstractReconfigurationScheme)
     # saveObservables_before!(Observables.BasicAcc,i,Walkers,H,reconfiguration)
@@ -113,11 +117,11 @@ function saveObservables_after!(Observables::LazyObservableAccumulator,i,Walkers
 end
 
 function Lazy_Obs_Acc_projection!(Observables::LazyObservableAccumulator,n,Walkers::AbstractWalkerEnsemble)
-    (;Obs_numerators,Obs_denominators,Obs_Buffers) = Observables
+    (;Obs_numerators,Obs_denominators,Obs_Buffers,m_rhs_values) = Observables
     (;PopulationMatrix,Gnps,reconfigurationTable) = Observables.BasicAcc
     
     _fill_conf_buffers!(Observables,n,Walkers)    
-    m_max = projection_order(Observables)
+    m_max = maximum(Observables.m_values)
 
     getPopulationMatrix!(PopulationMatrix,reconfigurationTable,n,m_max)
     Nw = length(eachindex(Walkers))
@@ -149,7 +153,8 @@ function Lazy_Obs_Acc_projection!(Observables::LazyObservableAccumulator,n,Walke
             m_index = m_indices[m_linear]
 
             m = m_values[m_index]
-            Gnp = Gnps[n,1+2m]
+            n > m + m_rhs_values[m_index] || continue # warm-up: not enough previous steps yet
+            Gnp = Gnps[n,1+m+m_rhs_values[m_index]]
             Gnp == 0 && continue
 
             if obs_idx == first_obs_idx
@@ -157,9 +162,8 @@ function Lazy_Obs_Acc_projection!(Observables::LazyObservableAccumulator,n,Walke
             end
 
             n_m_wrapped = mod1(n-m,lastindex(Obs_Buffers,3))
-            m_index_wrapped = mod1(m_index,lastindex(PopulationMatrix_parent,2))
 
-            WalkerPopulations = @view PopulationMatrix_parent[:,m_index_wrapped]
+            WalkerPopulations = @view PopulationMatrix_parent[:,m+1] # column m+1: number of descendants at step n of the walkers at step n-m
             walker_confs = @view Obs_Buffers_arr[:,:,n_m_wrapped]
 
             obs_avg = average_obs_walkers(ObsFunc,obs_idx,walker_confs,WalkerPopulations)

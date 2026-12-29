@@ -168,6 +168,37 @@ function saveObservables_before!(Observables::BasicAccumulator,n,Walkers::Abstra
 end
 
 """
+    resolve_m_rhs(m_rhs, m_values, max_window)
+
+Return the number of right-hand side projection steps belonging to each left-hand side projection order in `m_values`.
+
+An observable measured at step `n₀` is projected from both sides:
+- *left-hand side* (`m`, the projection order): the `m` steps *after* the measurement (forward walking), which project the guiding function onto the ground state. This is needed for any number of walkers.
+- *right-hand side* (`m_rhs`): reweighting with the average walker weights of the `m_rhs` steps up to and including `n₀`. The walkers are already distributed according to the (mixed) ground state distribution, up to a population control bias that decreases as `1/NWalkers`, so this only needs to remove that bias.
+
+Both sides together use the product of the last `m + m_rhs` average weights, whose fluctuations grow with its length. With many walkers, the right-hand side can thus be chosen shorter than the left-hand side to reduce statistical errors, while with few walkers it must not be too short.
+
+# Arguments
+- `m_rhs`: `nothing` for a symmetric projection (`m_rhs = m` for each `m`), or a non-negative integer used for all `m`.
+- `m_values`: the left-hand side projection orders.
+- `max_window`: the largest available `m + m_rhs` (`2m_proj - 1` for a [`BasicAccumulator`](@ref) with projection order `m_proj`). An `ArgumentError` is thrown if it is exceeded.
+"""
+function resolve_m_rhs(m_rhs::Union{Nothing,Integer},m_values,max_window::Integer)
+    m_rhs_values = isnothing(m_rhs) ? collect(Int,m_values) : fill(Int(m_rhs),length(m_values))
+    all(>=(0),m_rhs_values) || throw(ArgumentError("m_rhs must be non-negative, got m_rhs = $m_rhs"))
+    window = maximum(m_values .+ m_rhs_values)
+    window <= max_window || throw(ArgumentError("The total projection length m + m_rhs = $window exceeds the maximum of $max_window. Decrease m_rhs or increase the projection order of the BasicAccumulator."))
+    return m_rhs_values
+end
+
+"""
+    max_projection_window(Observables::BasicAccumulator)
+
+Return the largest number of consecutive average walker weights whose product is stored in `Observables.Gnps`, i.e. the maximal total (left plus right) projection length.
+"""
+max_projection_window(Observables::BasicAccumulator) = size(Observables.Gnps,2) - 1
+
+"""
     getEnergy_step!(en_numerator, Gnp_denominator, Gnp, localEnergies, n, NSites)
 
 Accumulate the contribution of step `n` into `en_numerator` and `Gnp_denominator`, for every projection order `p < n`.

@@ -1,4 +1,4 @@
-function getObs_diagonal(Gnps::AbstractMatrix,AllConfigs::AbstractArray{T,3},reconfigurationTable,ObsFunc::AbstractObservable,m_values) where T
+function getObs_diagonal(Gnps::AbstractMatrix,AllConfigs::AbstractArray{T,3},reconfigurationTable,ObsFunc::AbstractObservable,m_values;m_rhs::Union{Nothing,Integer}=nothing) where T
     N = lastindex(AllConfigs,ndims(AllConfigs))
 
     Nw = lastindex(AllConfigs,ndims(AllConfigs)-1)
@@ -7,6 +7,7 @@ function getObs_diagonal(Gnps::AbstractMatrix,AllConfigs::AbstractArray{T,3},rec
 
     PopulationMatrix = similar(reconfigurationTable)
     m_values = 0:m_max-1
+    m_rhs_values = resolve_m_rhs(m_rhs,m_values,size(Gnps,2)-1)
     Obs = obs(ObsFunc)
     
     num_m = [zeros(size(Obs)) for _ in m_values]
@@ -24,7 +25,8 @@ function getObs_diagonal(Gnps::AbstractMatrix,AllConfigs::AbstractArray{T,3},rec
         _fill_obs_buffer!(ObsBuffer,n,ObsFunc,AllConfigs,m_max)
         for m_index in eachindex(m_values)
             m = m_values[m_index]
-            Gnp = Gnps[n,1+2m]
+            n > m + m_rhs_values[m_index] || continue # warm-up: not enough previous steps yet
+            Gnp = Gnps[n,1+m+m_rhs_values[m_index]]
             Gnp == 0 && continue
 
             denom_m[m_index] += Gnp
@@ -46,12 +48,19 @@ function getObs_diagonal(Gnps::AbstractMatrix,AllConfigs::AbstractArray{T,3},rec
     return num_m
     
 end
-function getObs_diagonal(Observer,ObsFunc::AbstractObservable,m_values)
+"""
+    getObs_diagonal(Observer, ObsFunc::AbstractObservable, m_values; m_rhs = nothing)
+
+Compute the diagonal observable `ObsFunc` from the configurations stored in `Observer` for the projection orders `m = 0, 1, ..., maximum(m_values)-1`, returned as a vector with one entry per `m`.
+
+`m_rhs` sets the number of projection steps on the right-hand side of the observable, see [`resolve_m_rhs`](@ref): `nothing` (default) for `m_rhs = m`, or a fixed integer.
+"""
+function getObs_diagonal(Observer,ObsFunc::AbstractObservable,m_values;m_rhs::Union{Nothing,Integer}=nothing)
     Obs = getObs(Observer)
-    Gnps = precomputeNormalizedAccWeight(Obs.TotalWeights,2*maximum(m_values))
+    Gnps = precomputeNormalizedAccWeight(Obs.TotalWeights,maximum(m_values)+something(m_rhs,maximum(m_values)))
     SaveConfigs = Obs.SaveConfigs
     reconfigurationTable = Obs.reconfigurationTable
-    return getObs_diagonal(Gnps,SaveConfigs,reconfigurationTable,ObsFunc,m_values)
+    return getObs_diagonal(Gnps,SaveConfigs,reconfigurationTable,ObsFunc,m_values;m_rhs)
 end
 
 function getPopulationMatrix!(PopulationMatrix,reconfigurationTable::AbstractMatrix,n,projectionLength)
