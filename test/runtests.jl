@@ -828,6 +828,144 @@ end
     end
 end
 
+@testitem "Diagonal accumulators: right-hand side projection" begin
+    include("utils.jl")
+    using GreenFunctionMonteCarlo.Statistics: mean
+
+    NSites = 4
+    NSteps = 400
+    NWalkers = 5
+    m_proj = 12
+    (; Hilbert, H) = getMinimalExample(NSites, 1.0, 1.0)
+    config = BosonConfig(Hilbert)
+    prob = GFMCProblem(config, NWalkers, ContinuousTimePropagator(0.1, -5.0); logψ = GFMC.EqualWeightSuperposition(), H, Hilbert)
+
+    outfile = tempname()
+    BObs = GFMC.BasicObserver(nothing, NSteps, NWalkers)
+    CObs = GFMC.ConfigurationObserver(nothing, config, NSteps, NWalkers)
+    BAcc = GFMC.BasicAccumulator(nothing, m_proj, NWalkers)
+    Occ = OccupationNumber(NSites)
+    strided = 0:3:m_proj-1
+
+    m_rhs_list = (nothing, 0, 4)
+    Accs = [ObservableAccumulator(Occ, BAcc, m_proj, NWalkers, 1; m_rhs) for m_rhs in m_rhs_list]
+    LazyAccs = [LazyObservableAccumulator(config, Occ, BAcc, strided, NWalkers, 1; m_rhs) for m_rhs in m_rhs_list]
+    FileAcc = LazyObservableAccumulator(outfile, config, Occ, BAcc, strided, NWalkers, 1; m_rhs = 4)
+
+    runGFMC!(prob, CombinedObserver((BObs, CObs, BAcc, Accs..., LazyAccs..., FileAcc)), NSteps; rng = StableRNG(12), logger = nothing)
+
+    get_result(Acc) = only(GFMC.get_obs_from_accumulator_bunching(Acc, 1))
+    results = get_result.(Accs)
+    for (m_rhs, res, LazyAcc) in zip(m_rhs_list, results, LazyAccs)
+        @testset "m_rhs = $m_rhs" begin
+            Gnps = GFMC.precomputeNormalizedAccWeight(BObs.TotalWeights, 2m_proj)
+            reference = stack(getObs_diagonal(Gnps, CObs.SaveConfigs, BObs.reconfigurationTable, Occ, 1:m_proj; m_rhs))
+            @test res ≈ reference atol = 1e-10
+            @test get_result(LazyAcc) ≈ reference[:, strided .+ 1] atol = 1e-10
+        end
+    end
+    # the right-hand side must have an effect, and agree where the windows coincide
+    @test !isapprox(results[1], results[2]; rtol = 1e-6)
+    @test results[1][:, 1] ≈ results[2][:, 1] # m = 0
+    @test results[1][:, 5] ≈ results[3][:, 5] # m = 4
+
+    @test GFMC.HDF5.h5read(outfile, "OccupationNumber_m_rhs_values") == fill(4, length(strided))
+
+    @testset "invalid projection lengths" begin
+        @test_throws ArgumentError ObservableAccumulator(Occ, BAcc, m_proj, NWalkers, 1; m_rhs = -1)
+        @test_throws ArgumentError ObservableAccumulator(Occ, BAcc, m_proj, NWalkers, 1; m_rhs = m_proj + 1)
+        @test_throws ArgumentError LazyObservableAccumulator(config, Occ, BAcc, strided, NWalkers, 1; m_rhs = 2m_proj)
+        @test_throws AssertionError ObservableAccumulator(Occ, BAcc, m_proj + 1, NWalkers, 1; m_rhs = 0)
+    end
+end
+
+@testitem "Forward Walking right-hand side projection" begin
+    include("utils.jl")
+    using GreenFunctionMonteCarlo.LinearAlgebra
+    using GreenFunctionMonteCarlo.Statistics
+
+    NSites = 6
+    (; Hilbert, H) = getMinimalExample(NSites, 1.0, 1.0)
+    moves = collect(eachcol(Bool.(I(NSites))))
+    Observable = GFMC.offdiagonalObservable(moves, (idx, ψratio, x) -> ψratio, Hilbert) # Σᵢ σxᵢ
+    logψ = GFMC.EqualWeightSuperposition()
+    config = BosonConfig(Hilbert)
+
+    basis = [BosonConfig(Bool.(digits(k, base = 2, pad = NSites))) for k in 0:2^NSites-1]
+    X = [count(x .!= y) == 1 ? 1.0 : 0.0 for x in basis, y in basis]
+    ψ0 = eigen(Symmetric(Diagonal(GFMC.get_diagonal(H).(basis)) - X)).vectors[:, 1]
+    X_exact = ψ0' * X * ψ0
+
+    NWalkers = 4
+    mProj = 10
+    cadence = 3
+    prob = GFMCProblem(config, NWalkers, ContinuousTimePropagator(0.1); logψ, H, Hilbert, parallelization = GFMC.SingleThreaded()) # reproducible for any number of threads
+    mean_w, w_avg = GFMC.estimate_weights_continuousTime!(prob; Nepochs = 5, Nsamples = 500, logger = nothing, rng = StableRNG(1))
+    CT = ContinuousTimePropagator(0.1, w_avg)
+
+    makeFW(BAcc, seed; kwargs...) = GFMC.ForwardWalkingAccumulator(Observable, BAcc, config, logψ, H, Hilbert, CT, mProj, cadence, NWalkers; rng = StableRNG(seed), kwargs...)
+
+    @testset "default and invalid values" begin
+        BAcc = GFMC.BasicAccumulator(nothing, mProj + 1, NWalkers)
+        @test makeFW(BAcc, 1).m_rhs_values == 0:mProj
+        @test makeFW(BAcc, 1; m_rhs = 3).m_rhs_values == fill(3, mProj + 1)
+        @test_throws ArgumentError makeFW(BAcc, 1; m_rhs = -1)
+        @test_throws ArgumentError makeFW(BAcc, 1; m_rhs = 2(mProj + 1))
+    end
+
+    # Records Σ_α seed_weights[origin[α]] / Nsub * cum_weight of each active slot, i.e. the numerator without
+    # the right-hand side weight. Must run after the ForwardWalkingAccumulator `FW`, whose cadence must not
+    # divide mProj (otherwise, finished slots are immediately reused).
+    struct SlotRecorder{T} <: GFMC.AbstractObserver
+        FW::T
+        data::Dict{Tuple{Int,Int},Vector{Float64}}  # (n_seed, p) => value for each move
+    end
+    function GFMC.saveObservables_before!(R::SlotRecorder, n, args...)
+        for slot in R.FW.slots
+            group = slot isa AbstractVector ? slot : [slot]
+            s = first(group)
+            s.n_seed > 0 && s.n_seed + s.step == n || continue
+            R.data[(s.n_seed, s.step)] = [mean(g.seed_weights[g.origin]) * g.cum_weight for g in group]
+        end
+    end
+    GFMC.saveObservables_after!(::SlotRecorder, args...) = nothing
+
+    @testset "numerator and denominator are weighted with both sides, order = $order" for order in (mProj + 1, 6)
+        # order = 6: smallest BasicAccumulator that allows for mProj = 10
+        NSteps = 60
+        BObs = GFMC.BasicObserver(nothing, NSteps, NWalkers)
+        BAcc = GFMC.BasicAccumulator(nothing, order, NWalkers; weight_normalization = mean_w)
+        FWs = (makeFW(BAcc, 1), makeFW(BAcc, 2; m_rhs = 0), makeFW(BAcc, 3; m_rhs = 5), makeFW(BAcc, 4; m_rhs = 5, resolve_moves = true))
+        Recorders = map(FW -> SlotRecorder(FW, Dict{Tuple{Int,Int},Vector{Float64}}()), FWs)
+        runGFMC!(prob, CombinedObserver((BObs, BAcc, FWs..., Recorders...)), NSteps; Propagator = CT, rng = StableRNG(2), logger = nothing)
+        w = BObs.TotalWeights ./ mean_w
+        for (FW, R) in zip(FWs, Recorders), p in 0:mProj
+            m_rhs = FW.m_rhs_values[p+1]
+            seeds = [s for s in cadence:cadence:NSteps if s > m_rhs && s + p <= NSteps]
+            @test FW.Denom[p+1, 1] ≈ sum(prod(w[s-m_rhs+1:s+p]) for s in seeds)
+            Num = ndims(FW.Num) == 3 ? FW.Num[:, p+1, 1] : FW.Num[p+1, 1:1]
+            @test Num ≈ sum(prod(w[s-m_rhs+1:s]) * R.data[(s, p)] for s in seeds)
+        end
+    end
+
+    @testset "removes population control bias" begin
+        # With few walkers, forward walking alone converges to a biased value.
+        NSteps = 200_000
+        num_bins = 30
+        BAcc = GFMC.BasicAccumulator(nothing, 16, NWalkers; weight_normalization = mean_w, num_bins, bin_elements = cld(NSteps, num_bins))
+        FWdefault = makeFW(BAcc, 5)
+        FWfixed = makeFW(BAcc, 6; m_rhs = 10, resolve_moves = true)
+        FWnone = makeFW(BAcc, 7; m_rhs = 0)
+        runGFMC!(prob, CombinedObserver((BAcc, FWdefault, FWfixed, FWnone)), NSteps; Propagator = CT, rng = StableRNG(3), logger = nothing)
+        estimate(FW) = GFMC.get_observable_from_accumulator(FW, 1:num_bins)
+        err_default = abs(estimate(FWdefault)[end] / X_exact - 1)
+        err_fixed = abs(sum(estimate(FWfixed)[:, end]) / X_exact - 1)
+        err_none = abs(estimate(FWnone)[end] / X_exact - 1)
+        @test err_default < err_none / 2
+        @test err_fixed < err_none / 2
+    end
+end
+
 @testitem "Forward Walking resolve_moves skips forbidden moves" begin
     # resolve_moves applies every move to its own copy of each walker. A move that is forbidden in the
     # walker's configuration (zero weight) must not be applied: with a hard-core constraint it used to

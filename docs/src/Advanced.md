@@ -50,6 +50,24 @@ If we call the function with `bunching = 8`, the following will happen:
 !!! warning
     To estimate error bars, you must ensure that the bins are sufficiently decorrelated. This typically requires long simulations.
 
+## Projection on both sides of an observable
+For observables which do not commute with the Hamiltonian, the ground state has to be projected out on *both* sides of the operator. The two sides play different roles:
+- **Left-hand side**, `m` steps *after* the measurement (forward walking): projects the guiding function onto the ground state. This is required for any number of walkers.
+- **Right-hand side**, `m_rhs` steps *before* the measurement: removes the population control bias, which is present because of the finite number of walkers and decreases as ``1/N_\mathrm{walkers}``.
+
+By default, both sides use the same number of steps, `m_rhs = m`. This is a safe choice, since the bias vanishes on both sides as `m` is increased. However, the estimator is reweighted with a product of `m + m_rhs` average walker weights, and the fluctuations of this product increase the statistical error. The right-hand side can be fixed independently with the keyword `m_rhs`, which is accepted by [`LazyObservableAccumulator`](@ref), [`ObservableAccumulator`](@ref), [`ForwardWalkingAccumulator`](@ref) and [`getObs_diagonal`](@ref):
+```julia
+OccNumAcc = LazyObservableAccumulator(outfile, startConfig, OccNum, BasicAcc, projection_values, NWalkers, 1; m_rhs = 10)
+```
+A rough estimate for when this is worthwhile can be obtained from the energy. Let ``\delta E`` be the difference between the *total* energy at projection order zero and its converged value, i.e. the population control bias of the energy. The right-hand side projection over an imaginary time ``\tau_\mathrm{rhs}`` then increases the statistical error by a factor of up to roughly ``e^{\delta E \, \tau_\mathrm{rhs}}``:
+- If ``\delta E \, \tau_\mathrm{rhs} \ll 1`` (many walkers, good guiding function), there is little to gain and the default is fine.
+- Otherwise, choose the smallest `m_rhs` for which the energy is converged as a function of the projection order, and then check the convergence of the observable in `m`.
+
+!!! warning
+    `m_rhs = 0` leaves the population control bias uncorrected. This bias does not vanish as `m` is increased, so the observable may appear converged to a wrong value.
+
+The values used are stored in the output file as `Obs_Name_m_rhs_values` (`Obs_Name_ForwardWalking_m_rhs_values` for a `ForwardWalkingAccumulator`). For diagonal observables, the total projection length `m + m_rhs` is limited to `2m_proj - 1`, where `m_proj` is the projection order of the `BasicAccumulator`. For a `ForwardWalkingAccumulator`, this limit applies to each side separately.
+
 ## Saving simulation parameters
 To store parameters of the simulation, such as model parameters, number of walkers, time step, etc., GreenFunctionMonteCarlo.jl provides a function `save_params_dict`, which saves a dictionary of key-value pairs to an HDF5 file. This can be useful for keeping track of the simulation settings alongside the results.
 Nested dicts are also supported and will be stored as HDF5 groups.

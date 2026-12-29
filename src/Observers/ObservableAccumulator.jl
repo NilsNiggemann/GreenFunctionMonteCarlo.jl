@@ -21,6 +21,7 @@ struct ObservableAccumulator{ObsType<:AbstractObservable,T_high<:AbstractFloat,T
     Obs_Buffers::CircularArrays.CircularArray{T_low, 3, Array{T_low, 3}}
     Obs_numerators::Array{T_high,3}
     Obs_denominators::Matrix{T_high}
+    m_rhs_values::Vector{Int}
 end
 projection_order(Observables::ObservableAccumulator) = size(Observables.Obs_denominators,1) - 1
 
@@ -31,7 +32,7 @@ function reset_accumulator!(Observables::ObservableAccumulator)
 end
 _type_stripped(::T) where T = nameof(T)
 """
-    ObservableAccumulator(filename, Observable::AbstractObservable, BasicAcc::BasicAccumulator, m_proj::Integer, NWalkers::Integer, NThreads::Integer; Obs_Name = _type_stripped(Observable))
+    ObservableAccumulator(filename, Observable::AbstractObservable, BasicAcc::BasicAccumulator, m_proj::Integer, NWalkers::Integer, NThreads::Integer; Obs_Name = _type_stripped(Observable), m_rhs = nothing)
 
 Constructs an `ObservableAccumulator` for accumulating measurements of a given observable during a Monte Carlo simulation.
 
@@ -43,15 +44,20 @@ Constructs an `ObservableAccumulator` for accumulating measurements of a given o
 - `NWalkers::Integer`: The number of walkers used in the simulation.
 - `NThreads::Integer`: The number of threads to be used for parallel accumulation.
 - `Obs_Name`: (optional) The name of the observable, defaults to the name of the Observable struct.
+- `m_rhs`: (optional) Number of projection steps applied *before* the measurement (right-hand side), see [`resolve_m_rhs`](@ref). `nothing` (default) uses the same number of steps on both sides of the observable. An integer keeps the right-hand side fixed for every projection order.
 
 # Returns
 An `ObservableAccumulator` object configured for the specified observable and simulation parameters.
 """
-function ObservableAccumulator(filename,Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_proj::Integer,NWalkers::Integer,NThreads::Integer;Obs_Name = _type_stripped(Observable))
+function ObservableAccumulator(filename,Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_proj::Integer,NWalkers::Integer,NThreads::Integer;Obs_Name = _type_stripped(Observable),m_rhs::Union{Nothing,Integer}=nothing)
     Obs_out = obs(Observable)
     NumObs = length(Obs_out)
 
     num_bins = get_num_bins(BasicAcc)
+
+    @assert m_proj <= projection_order(BasicAcc) "Projection order m_proj=$(m_proj) must not exceed the projection order of the BasicAccumulator =$(projection_order(BasicAcc))"
+    m_values = collect(0:m_proj-1)
+    m_rhs_values = resolve_m_rhs(m_rhs,m_values,max_projection_window(BasicAcc))
 
     ObsFunc_buffer = [copy(Observable) for _ in 1:NThreads]
     Obs_Buffers = CircularArrays.CircularArray(zeros(eltype(Obs_out),NumObs,NWalkers,m_proj))
@@ -59,13 +65,13 @@ function ObservableAccumulator(filename,Observable::AbstractObservable,BasicAcc:
     Obs_numerators = maybe_MMap_array(filename,"$(Obs_Name)_numerator",Float64,(NumObs,m_proj,num_bins))
     Obs_denominators = maybe_MMap_array(filename,"$(Obs_Name)_denominator",Float64,(m_proj,num_bins))
 
-    m_values = collect(0:m_proj-1)
     maybe_write_array(filename,"$(Obs_Name)_m_values", m_values)
-    ObsAcc = ObservableAccumulator(BasicAcc,ObsFunc_buffer,Obs_Buffers,Obs_numerators,Obs_denominators)
+    maybe_write_array(filename,"$(Obs_Name)_m_rhs_values", m_rhs_values)
+    ObsAcc = ObservableAccumulator(BasicAcc,ObsFunc_buffer,Obs_Buffers,Obs_numerators,Obs_denominators,m_rhs_values)
     return ObsAcc
 end
 
-ObservableAccumulator(Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_proj::Integer,NWalkers::Integer,NThreads::Integer) = ObservableAccumulator(nothing,Observable::AbstractObservable,BasicAcc,m_proj::Integer,NWalkers::Integer,NThreads::Integer)
+ObservableAccumulator(Observable::AbstractObservable,BasicAcc::BasicAccumulator,m_proj::Integer,NWalkers::Integer,NThreads::Integer;kwargs...) = ObservableAccumulator(nothing,Observable,BasicAcc,m_proj,NWalkers,NThreads;kwargs...)
 
 function saveObservables_before!(Observables::ObservableAccumulator,i,Walkers::AbstractWalkerEnsemble,H::AbstractSignFreeOperator,reconfiguration::AbstractReconfigurationScheme)
     # saveObservables_before!(Observables.BasicAcc,i,Walkers,H,reconfiguration)
@@ -128,7 +134,7 @@ end
 
 function Obs_Acc_projection!(Observables::ObservableAccumulator,n,Walkers::AbstractWalkerEnsemble)
 
-    (;Obs_numerators,Obs_denominators,Obs_Buffers) = Observables
+    (;Obs_numerators,Obs_denominators,Obs_Buffers,m_rhs_values) = Observables
     (;PopulationMatrix,Gnps,reconfigurationTable) = Observables.BasicAcc
     
     nThreads = length(Observables.ObsFunc_buffer)
@@ -154,7 +160,8 @@ function Obs_Acc_projection!(Observables::ObservableAccumulator,n,Walkers::Abstr
         Threads.@spawn begin
             for m_index in m_batch
                 m = m_values[m_index]
-                Gnp = Gnps[n,1+2m]
+                n > m + m_rhs_values[m_index] || continue # warm-up: not enough previous steps yet
+                Gnp = Gnps[n,1+m+m_rhs_values[m_index]]
                 Gnp == 0 && continue
                 Obs_denominators[m_index,bin_index] += Gnp
                 n_m_wrapped = mod1(n-m,lastindex(Obs_Buffers,3))

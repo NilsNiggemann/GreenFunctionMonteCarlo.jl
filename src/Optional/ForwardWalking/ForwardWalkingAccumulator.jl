@@ -28,6 +28,12 @@ reading it at the *current* step `n` (not the seed step `n_seed`) gives exactly 
 growth over `[n_seed+1, n]` — the same window the forked sub-population has itself been advancing
 over. See `straight_forward_walking.md` (repo root) for the full derivation.
 
+The main population that seeds the sub-populations carries a population control bias `∝ 1/NWalkers`,
+which forward walking alone cannot remove, no matter how large `p` is. Each seed event is therefore
+additionally reweighted by the main population's weight growth over the `m_rhs` steps up to and
+including the seed step, `BasicAcc.Gnps[n_seed, 1+m_rhs]` (the right-hand side projection, see
+[`resolve_m_rhs`](@ref)). This factor multiplies both `Num` and `Denom`.
+
 Crucially, the bias-correction is *walker-level*, not population-level: each of the `Nsub` seed
 walkers keeps its own observable weight, and each sub-walker's exact seed ancestry is tracked
 forward (via `MinimalReconfiguration`'s discrete-duplication list, the same ancestry mechanism
@@ -68,13 +74,15 @@ struct ForwardWalkingAccumulator{ObsType<:AbstractOffdiagonalObservable,SlotType
     pending::Vector{FS}                     # reusable list of slots to advance in the current step
     Num::NA
     Denom::Matrix{Float64}
+    m_rhs_values::Vector{Int}               # right-hand side projection steps for each p = 0..mProj
 end
 
 """
     ForwardWalkingAccumulator(filename, Observable::AbstractOffdiagonalObservable, BasicAcc::BasicAccumulator,
                                conf, logψ::AbstractGuidingFunction, H::AbstractSignFreeOperator, Hilbert::AbstractHilbertSpace,
                                propagator::AbstractPropagator, mProj::Integer, cadence::Integer, Nsub::Integer;
-                               parallelization=SingleThreaded(), rng=Random.default_rng(), num_bins=get_num_bins(BasicAcc))
+                               parallelization=SingleThreaded(), rng=Random.default_rng(), num_bins=get_num_bins(BasicAcc),
+                               resolve_moves=false, m_rhs=nothing)
 
 Construct a [`ForwardWalkingAccumulator`](@ref) for measuring `⟨Observable⟩` via streaming forward walking.
 
@@ -104,6 +112,11 @@ Construct a [`ForwardWalkingAccumulator`](@ref) for measuring `⟨Observable⟩`
   `ForwardWalkingAccumulator`s, bundled into one object/array. Costs `n_moves` times the sub-population
   memory/compute of the default mode (there is no cheaper way to recover individual move values, since
   the default mode's stochastic sampling only ever estimates their sum).
+- `m_rhs`: number of projection steps applied *before* the measurement (right-hand side), see
+  [`resolve_m_rhs`](@ref). `nothing` (default) uses `m_rhs = p` at each projection order `p`, as for
+  diagonal observables. An integer (smaller than `2*projection_order(BasicAcc)`) keeps `m_rhs` fixed
+  for all `p`. `m_rhs = 0` disables the right-hand side projection, leaving a population control bias
+  that does not vanish with increasing `p`.
 """
 function ForwardWalkingAccumulator(filename, Observable::AbstractOffdiagonalObservable, BasicAcc::BasicAccumulator,
                                     conf, logψ::AbstractGuidingFunction, H::AbstractSignFreeOperator, Hilbert::AbstractHilbertSpace,
@@ -111,9 +124,14 @@ function ForwardWalkingAccumulator(filename, Observable::AbstractOffdiagonalObse
                                     parallelization::AbstractParallelizationScheme = SingleThreaded(),
                                     rng::Random.AbstractRNG = Random.default_rng(),
                                     num_bins::Integer = get_num_bins(BasicAcc),
-                                    resolve_moves::Bool = false)
+                                    resolve_moves::Bool = false,
+                                    m_rhs::Union{Nothing,Integer} = nothing)
 
     @assert mProj < 2 * projection_order(BasicAcc) "ForwardWalkingAccumulator requires mProj < 2*projection_order(BasicAcc), got mProj=$mProj, 2*projection_order(BasicAcc)=$(2*projection_order(BasicAcc)); otherwise BasicAcc.Gnps's circular buffer doesn't have enough valid columns to cover every forward-walking continuation depth, silently corrupting Denom."
+
+    # Both sides are read from separate rows of Gnps (at the current step and at the seed step), so each side
+    # may use the full window by itself, unlike for diagonal observables.
+    m_rhs_values = resolve_m_rhs(m_rhs, 0:mProj, mProj + max_projection_window(BasicAcc))
 
     n_slots = fld(mProj, cadence) + 1
     n_mv = n_moves(Observable)
@@ -131,9 +149,11 @@ function ForwardWalkingAccumulator(filename, Observable::AbstractOffdiagonalObse
         Num = maybe_MMap_array(filename, "$(_type_stripped(Observable))_ForwardWalking_numerator", Float64, (mProj + 1, num_bins))
     end
 
+    maybe_write_array(filename, "$(_type_stripped(Observable))_ForwardWalking_m_rhs_values", m_rhs_values)
+
     pending = similar(_flat_slots(slots), 0)
     return ForwardWalkingAccumulator(BasicAcc, Observable, slots, Int(cadence), Int(mProj), propagator, logψ, Hilbert,
-                                      parallelization, weights_bufs, RNGs, pending, Num, Denom)
+                                      parallelization, weights_bufs, RNGs, pending, Num, Denom, m_rhs_values)
 end
 
 function ForwardWalkingAccumulator(Observable::AbstractOffdiagonalObservable, BasicAcc::BasicAccumulator, args...; kwargs...)
@@ -200,7 +220,7 @@ function saveObservables_before!(FW::ForwardWalkingAccumulator, n, Walkers::Abst
     if mod(n, FW.cadence) == 0
         slot = _find_free_slot(FW.slots)
         _seed!(slot, FW, Walkers, n)
-        n > 1 && _record_seed!(FW, slot, get_bin_index(n, FW.BasicAcc))
+        n > 1 && _record_seed!(FW, slot, n)
     end
     return nothing
 end
@@ -217,17 +237,22 @@ function _record_slots!(FW::ForwardWalkingAccumulator, n)
     for slot_or_group in FW.slots
         group = _as_group(slot_or_group)
         first(group).active || continue
-        # No warm-up guard needed here (unlike BasicAccumulator's own getEnergy_step!, which guards
-        # `n > p`): a slot's `step` advances by exactly 1 per main-loop call from the moment it's
-        # seeded, so the current step is always `n = n_seed + slot.step = n_seed + c - 1`, and since
-        # `n_seed >= 1` this gives `n >= c`, which is always within Gnps[n,c]'s freshly-written,
-        # valid range (see the type docstring for why reading at the *current* n, not n_seed, is what
-        # makes this the correct forward-looking reference-population weight growth).
         c = first(group).step + 1
-        _add_num!(FW.Num, slot_or_group, c, bin_index)
-        # Denom is the reference-population growth, independent of the observable/move, so it is
-        # shared across every move of a resolve_moves group.
-        FW.Denom[c, bin_index] += FW.BasicAcc.Gnps[n, c]
+        n_seed = first(group).n_seed
+        m_rhs = FW.m_rhs_values[c]
+        # Warm-up guard: a slot's `step` advances by exactly 1 per main-loop call from the moment it's
+        # seeded, so `n = n_seed + c - 1 >= c`, and Gnps[n,c] is always within its freshly-written, valid
+        # range (see the type docstring for why reading at the *current* n, not n_seed, is what makes this
+        # the correct forward-looking reference-population weight growth). Gnps[n_seed,1+m_rhs] is only
+        # valid for `n_seed > m_rhs`. Row `n_seed` has not been overwritten yet, since
+        # `n - n_seed <= mProj < size(Gnps,1)`.
+        if n_seed > m_rhs
+            rhs_weight = FW.BasicAcc.Gnps[n_seed, 1+m_rhs]
+            _add_num!(FW.Num, slot_or_group, c, bin_index, rhs_weight)
+            # Denom is the reference-population growth, independent of the observable/move, so it is
+            # shared across every move of a resolve_moves group.
+            FW.Denom[c, bin_index] += FW.BasicAcc.Gnps[n, c] * rhs_weight
+        end
         for slot in group
             slot.advanced = false
             slot.step == FW.mProj && (slot.active = false)
@@ -236,24 +261,23 @@ function _record_slots!(FW::ForwardWalkingAccumulator, n)
     return nothing
 end
 
-_add_num!(Num::AbstractMatrix, slot::ForwardWalkingSlot, c, bin_index) = (Num[c, bin_index] += origin_weighted_seed_value(slot) * slot.cum_weight)
-function _add_num!(Num::AbstractArray{<:Real,3}, group::AbstractVector{<:ForwardWalkingSlot}, c, bin_index)
+_add_num!(Num::AbstractMatrix, slot::ForwardWalkingSlot, c, bin_index, rhs_weight) = (Num[c, bin_index] += origin_weighted_seed_value(slot) * slot.cum_weight * rhs_weight)
+function _add_num!(Num::AbstractArray{<:Real,3}, group::AbstractVector{<:ForwardWalkingSlot}, c, bin_index, rhs_weight)
     for (i, slot) in enumerate(group)
-        Num[i, c, bin_index] += origin_weighted_seed_value(slot) * slot.cum_weight
+        Num[i, c, bin_index] += origin_weighted_seed_value(slot) * slot.cum_weight * rhs_weight
     end
     return Num
 end
 
-function _record_seed!(FW::ForwardWalkingAccumulator, slot::ForwardWalkingSlot, bin_index)
-    FW.Num[1, bin_index] += Statistics.mean(slot.seed_weights)
-    FW.Denom[1, bin_index] += slot.cum_weight
-    return nothing
-end
-function _record_seed!(FW::ForwardWalkingAccumulator, group::AbstractVector{<:ForwardWalkingSlot}, bin_index)
-    for (i, slot) in enumerate(group)
-        FW.Num[i, 1, bin_index] += Statistics.mean(slot.seed_weights)
-    end
-    FW.Denom[1, bin_index] += first(group).cum_weight
+# Depth p=0: right after seeding, `origin` is the identity and `cum_weight == 1`, so this is the plain mixed
+# estimator, reweighted by the right-hand side projection.
+function _record_seed!(FW::ForwardWalkingAccumulator, slot_or_group, n)
+    m_rhs = FW.m_rhs_values[1]
+    n > m_rhs || return nothing
+    bin_index = get_bin_index(n, FW.BasicAcc)
+    rhs_weight = FW.BasicAcc.Gnps[n, 1+m_rhs]
+    _add_num!(FW.Num, slot_or_group, 1, bin_index, rhs_weight)
+    FW.Denom[1, bin_index] += rhs_weight
     return nothing
 end
 
