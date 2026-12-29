@@ -61,6 +61,7 @@ GreenFunctionMonteCarlo.estimate_weights_continuousTime!
 GreenFunctionMonteCarlo.fulfills_constraint
 GreenFunctionMonteCarlo.getEnergies
 GreenFunctionMonteCarlo.getEnergy_step!
+GreenFunctionMonteCarlo.getObs_diagonal
 GreenFunctionMonteCarlo.get_bin_elements
 GreenFunctionMonteCarlo.get_bin_index
 GreenFunctionMonteCarlo.get_energy_from_accumulator
@@ -77,6 +78,7 @@ GreenFunctionMonteCarlo.isapplicable
 GreenFunctionMonteCarlo.log_Obs_energy
 GreenFunctionMonteCarlo.log_Obs_weights
 GreenFunctionMonteCarlo.log_observable
+GreenFunctionMonteCarlo.max_projection_window
 GreenFunctionMonteCarlo.minimizeReconfiguration!
 GreenFunctionMonteCarlo.n_moves
 GreenFunctionMonteCarlo.observable_weight
@@ -87,6 +89,7 @@ GreenFunctionMonteCarlo.propagate_walker!
 GreenFunctionMonteCarlo.propagateWalkers!
 GreenFunctionMonteCarlo.reconfigurateWalkers!
 GreenFunctionMonteCarlo.reset_accumulator!
+GreenFunctionMonteCarlo.resolve_m_rhs
 GreenFunctionMonteCarlo.runGFMC!
 GreenFunctionMonteCarlo.save_params_dict
 GreenFunctionMonteCarlo.saveObservables_after!
