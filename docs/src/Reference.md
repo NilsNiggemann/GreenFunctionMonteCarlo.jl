@@ -21,6 +21,8 @@ GreenFunctionMonteCarlo.BasicAccumulator
 GreenFunctionMonteCarlo.BasicObserver
 GreenFunctionMonteCarlo.BosonConfig
 GreenFunctionMonteCarlo.BosonHilbertSpace
+GreenFunctionMonteCarlo.ClusterCPS
+GreenFunctionMonteCarlo.ClusterCPSBuffer
 GreenFunctionMonteCarlo.CombinedObserver
 GreenFunctionMonteCarlo.ConfigObserver
 GreenFunctionMonteCarlo.ConfigurationObserver
@@ -68,6 +70,8 @@ GreenFunctionMonteCarlo.get_energy_from_accumulator
 GreenFunctionMonteCarlo.get_energy_from_accumulator_bunching
 GreenFunctionMonteCarlo.get_matrix_from_tri
 GreenFunctionMonteCarlo.get_move
+GreenFunctionMonteCarlo.get_params
+GreenFunctionMonteCarlo.get_tables
 GreenFunctionMonteCarlo.get_num_bins
 GreenFunctionMonteCarlo.get_obs_from_accumulator
 GreenFunctionMonteCarlo.get_obs_from_accumulator_bunching
@@ -92,6 +96,7 @@ GreenFunctionMonteCarlo.reset_accumulator!
 GreenFunctionMonteCarlo.resolve_m_rhs
 GreenFunctionMonteCarlo.runGFMC!
 GreenFunctionMonteCarlo.save_params_dict
+GreenFunctionMonteCarlo.set_params!
 GreenFunctionMonteCarlo.saveObservables_after!
 GreenFunctionMonteCarlo.saveObservables_before!
 GreenFunctionMonteCarlo.set_zero!
