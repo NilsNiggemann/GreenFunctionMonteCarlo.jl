@@ -117,7 +117,7 @@ function Lazy_Obs_Acc_projection!(Observables::LazyObservableAccumulator,n,Walke
     (;PopulationMatrix,Gnps,reconfigurationTable) = Observables.BasicAcc
     
     _fill_conf_buffers!(Observables,n,Walkers)    
-    m_max = projection_order(Observables)
+    m_max = maximum(Observables.m_values)
 
     getPopulationMatrix!(PopulationMatrix,reconfigurationTable,n,m_max)
     Nw = length(eachindex(Walkers))
@@ -157,9 +157,8 @@ function Lazy_Obs_Acc_projection!(Observables::LazyObservableAccumulator,n,Walke
             end
 
             n_m_wrapped = mod1(n-m,lastindex(Obs_Buffers,3))
-            m_index_wrapped = mod1(m_index,lastindex(PopulationMatrix_parent,2))
 
-            WalkerPopulations = @view PopulationMatrix_parent[:,m_index_wrapped]
+            WalkerPopulations = @view PopulationMatrix_parent[:,m+1] # column m+1: number of descendants at step n of the walkers at step n-m
             walker_confs = @view Obs_Buffers_arr[:,:,n_m_wrapped]
 
             obs_avg = average_obs_walkers(ObsFunc,obs_idx,walker_confs,WalkerPopulations)

@@ -808,6 +808,26 @@ end
     end
 end
 
+@testitem "LazyObservableAccumulator with strided m_values" begin
+    # The estimate at a given projection order must not depend on which other orders are requested.
+    include("utils.jl")
+    NSites, NWalkers, m_proj = 4, 10, 16
+    (; Hilbert, H) = getMinimalExample(NSites, 1.0, 1.0)
+    config = BosonConfig(Hilbert)
+    prob = GFMCProblem(config, NWalkers, ContinuousTimePropagator(0.1, -5.0); logψ = GFMC.EqualWeightSuperposition(), H, Hilbert)
+    BAcc = GFMC.BasicAccumulator(nothing, m_proj, NWalkers)
+    Occ = OccupationNumber(NSites)
+    m_lists = (0:m_proj-1, 1:m_proj-1, 0:2:m_proj-1, 0:5:m_proj-1, [m_proj - 1], [9, 3, 7])
+    Accs = [LazyObservableAccumulator(config, Occ, BAcc, ms, NWalkers, 1) for ms in m_lists]
+    BufferedAcc = ObservableAccumulator(Occ, BAcc, m_proj, NWalkers, 1)
+    runGFMC!(prob, CombinedObserver((BAcc, BufferedAcc, Accs...)), 300; rng = StableRNG(7), logger = nothing)
+    get_result(Acc) = only(GFMC.get_obs_from_accumulator_bunching(Acc, 1))
+    reference = get_result(BufferedAcc)
+    @testset "m_values = $ms" for (ms, Acc) in zip(m_lists, Accs)
+        @test get_result(Acc) ≈ reference[:, ms .+ 1] atol = 1e-10
+    end
+end
+
 @testitem "Forward Walking resolve_moves skips forbidden moves" begin
     # resolve_moves applies every move to its own copy of each walker. A move that is forbidden in the
     # walker's configuration (zero weight) must not be applied: with a hard-core constraint it used to
